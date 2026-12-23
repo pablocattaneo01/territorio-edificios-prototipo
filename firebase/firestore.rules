@@ -1,0 +1,111 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function signedIn() {
+      return request.auth != null;
+    }
+
+    function memberPath(uid) {
+      return /databases/$(database)/documents/members/$(uid);
+    }
+
+    function isActiveMember() {
+      return signedIn()
+        && request.auth.token.firebase.sign_in_provider == 'google.com'
+        && exists(memberPath(request.auth.uid))
+        && get(memberPath(request.auth.uid)).data.active == true;
+    }
+
+    function isPublisher() {
+      return isActiveMember()
+        && get(memberPath(request.auth.uid)).data.role == 'publisher';
+    }
+
+    function isAdmin() {
+      return isActiveMember()
+        && get(memberPath(request.auth.uid)).data.role == 'admin';
+    }
+
+    function validStatus(status) {
+      return status in ['pending', 'attended', 'no-answer', 'blocked'];
+    }
+
+    function eventPath(buildingId, eventId) {
+      return /databases/$(database)/documents/buildings/$(buildingId)/events/$(eventId);
+    }
+
+    function unitPath(buildingId, unitId) {
+      return /databases/$(database)/documents/buildings/$(buildingId)/units/$(unitId);
+    }
+
+    function linkedEventIsValid(buildingId, unitId, eventId) {
+      let path = eventPath(buildingId, eventId);
+      return existsAfter(path)
+        && getAfter(path).data.actorUid == request.auth.uid
+        && getAfter(path).data.unitId == unitId
+        && getAfter(path).data.previousStatus == resource.data.status
+        && getAfter(path).data.newStatus == request.resource.data.status
+        && getAfter(path).data.createdAt == request.time;
+    }
+
+    match /members/{uid} {
+      allow get: if isActiveMember() && (request.auth.uid == uid || isAdmin());
+      allow list: if isAdmin();
+      allow create, update: if isAdmin();
+      allow delete: if false;
+    }
+
+    match /publicProfiles/{uid} {
+      allow get, list: if isActiveMember();
+      allow create, update: if isAdmin()
+        && request.resource.data.keys().hasOnly(['displayName'])
+        && request.resource.data.displayName is string;
+      allow delete: if false;
+    }
+
+    match /buildings/{buildingId} {
+      allow get, list: if isActiveMember();
+      allow create, update: if isAdmin();
+      allow delete: if false;
+
+      match /units/{unitId} {
+        allow get, list: if isActiveMember();
+        allow create, delete: if isAdmin();
+        allow update: if isActiveMember()
+          && (isPublisher() || isAdmin())
+          && request.resource.data.diff(resource.data).affectedKeys()
+               .hasOnly(['status', 'updatedAt', 'lastEventId'])
+          && validStatus(request.resource.data.status)
+          && request.resource.data.updatedAt == request.time
+          && (resource.data.status != 'blocked' || isAdmin())
+          && linkedEventIsValid(buildingId, unitId, request.resource.data.lastEventId);
+      }
+
+      match /events/{eventId} {
+        allow get, list: if isActiveMember();
+        allow create: if isActiveMember()
+          && (isPublisher() || isAdmin())
+          && request.resource.data.keys().hasAll([
+               'actorUid', 'unitId', 'previousStatus', 'newStatus', 'createdAt'
+             ])
+          && request.resource.data.keys().hasOnly([
+               'actorUid', 'unitId', 'previousStatus', 'newStatus', 'createdAt'
+             ])
+          && request.resource.data.actorUid == request.auth.uid
+          && request.resource.data.createdAt == request.time
+          && validStatus(request.resource.data.previousStatus)
+          && validStatus(request.resource.data.newStatus)
+          && exists(unitPath(buildingId, request.resource.data.unitId))
+          && get(unitPath(buildingId, request.resource.data.unitId)).data.status
+               == request.resource.data.previousStatus
+          && existsAfter(unitPath(buildingId, request.resource.data.unitId))
+          && getAfter(unitPath(buildingId, request.resource.data.unitId)).data.status
+               == request.resource.data.newStatus
+          && getAfter(unitPath(buildingId, request.resource.data.unitId)).data.lastEventId
+               == eventId
+          && (request.resource.data.previousStatus != 'blocked' || isAdmin());
+        allow update, delete: if false;
+      }
+    }
+  }
+}
